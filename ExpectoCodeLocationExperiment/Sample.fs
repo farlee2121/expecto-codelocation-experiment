@@ -132,7 +132,7 @@ module CodeLocation =
 
   let getMethodName asm testCode =
     match testCode with
-    | Sync test ->
+    | Sync test ->  
       let t = getFuncTypeToUse test asm
       let m = t.GetTypeInfo().GetMethods () |> Array.find (fun m -> (m.Name = "Invoke") && (m.DeclaringType = t))
       (t.FullName, m.Name)
@@ -189,6 +189,39 @@ module CodeLocation =
       | xs -> {sourcePath = xs.Head.Document.Url ; lineNumber = xs.Head.StartLine}
 
 
+  let getSourceLocationMI (asm: Assembly) (method: MethodInfo) =
+    let lineNumberIndicatingHiddenLine = 0xfeefee
+    let getEcma335TypeName (clrTypeName:string) = clrTypeName.Replace("+", "/")
+
+    let types = getTypesForAssembly asm
+
+    let getMethods typeName =
+      match types.TryFind (getEcma335TypeName typeName) with
+      | Some t -> Some (t.Methods)
+      | _ -> None
+
+    let getFirstOrDefaultSequencePoint (m:MethodDefinition) =
+      m.Body.Instructions
+      |> Seq.tryPick (fun i ->
+        let sp = m.DebugInformation.GetSequencePoint i
+        if isNull sp |> not && sp.StartLine <> lineNumberIndicatingHiddenLine then
+          Some sp else None)
+
+
+    match getMethods (method.DeclaringType.Name) with
+    | None -> SourceLocation.empty
+    | Some methods ->
+      let candidateSequencePoints =
+        methods
+        |> Seq.where (fun m -> m.Name = method.Name)
+        |> Seq.choose getFirstOrDefaultSequencePoint
+        |> Seq.sortBy (fun sp -> sp.StartLine)
+        |> Seq.toList
+      match candidateSequencePoints with
+      | [] -> SourceLocation.empty
+      | xs -> {sourcePath = xs.Head.Document.Url ; lineNumber = xs.Head.StartLine}
+
+
   //val apply : f:(TestCode * FocusState * SourceLocation -> TestCode * FocusState * SourceLocation) -> _arg1:Test -> Test
   let getLocation (asm:Assembly) code =
     let typeName, methodName = getMethodName asm code
@@ -198,7 +231,71 @@ module CodeLocation =
       SourceLocation.empty
 
 
+  let findReferencesToMethod (method: MethodInfo) =
+    ()    
+
+
+module AssemblyMetadata =
+  open System.Reflection
+  open System.Reflection.Metadata
+  open System.Reflection.Metadata.Ecma335
+  open Mono.Reflection
+  open System
+  open System.Linq
+  let getUserStrings (metadata: MetadataReader) : string list  = 
+        let userStrings = ResizeArray()
+        
+        let nilHandle = MetadataTokens.UserStringHandle(0)
+        let mutable handle : UserStringHandle = metadata.GetNextHandle(nilHandle)
+        while (not handle.IsNil) do
+          userStrings.Add(metadata.GetUserString(handle))
+          handle <- metadata.GetNextHandle(handle)
+
+        userStrings |> Seq.toList
+
+  // SOURCE: https://stackoverflow.com/questions/5490025/c-sharp-reflection-and-finding-all-references 
+  let findMethodReferences (methodBase: MethodBase) = 
+    // MethodBase methodBase = typeof(TestClass).GetMethod("Test");
+    let instructions = Mono.Reflection. Disassembler.GetInstructions(methodBase)
+    
+    for instruction in instructions do
+        let methodInfo : MethodInfo = instruction.Operand :?> MethodInfo;
+
+        if(methodInfo |> (not << isNull)) then
+            let type' : Type = methodInfo.DeclaringType;
+            let parameters : ParameterInfo[] = methodInfo.GetParameters();
+
+            Console.WriteLine("{0}.{1}({2});",
+                type'.FullName,
+                methodInfo.Name,
+                String.Join(", ", parameters.Select(fun p -> p.ParameterType.FullName + " " + p.Name).ToArray())
+            )
+
+  let listStringLiteralsInMethod (methodBase: #MethodBase) = 
+    let instructions = Mono.Reflection. Disassembler.GetInstructions(methodBase)
+    
+    
+    let tryGetStringLiteral (instruction: Instruction) : string option =
+      if instruction.OpCode.Value = (int16)ILOpCode.Ldstr 
+      then Some (string instruction.Operand)
+      else None
+
+    instructions
+    |> Seq.choose tryGetStringLiteral
+    |> List.ofSeq
+  
+  let findStringLiteralReferences (methodInfo: byte array) =
+    ()
+
 open System.Linq
+open Mono.Cecil
+open System.Reflection.Metadata
+open System.Reflection.Metadata.Ecma335
+open System.IO
+
+
+module Examples = 
+  let testCaseExample = testCase "hi there" (fun () -> ())
 
 [<Tests>]
 let tests =
@@ -206,6 +303,37 @@ let tests =
     testCase "universe exists (╭ರᴥ•́)" <| fun _ ->
       let assembly = Assembly.GetAssembly(typeof<LetMeGetTheCurrentAssembly>)
       let types = assembly.DefinedTypes.ToList()
+      
+      let methods = Examples.testCaseExample.GetType().GetMethods()
+      let m = methods.First()
+
+      let testType = typeof<Expecto.Test>
+      let newTestLabel = testType.GetMethod("NewTestLabel")
+      let moduleDef= ModuleDefinition.ReadModule(assembly.Location)
+      let expectoModulePath= Path.Combine(Path.GetDirectoryName(assembly.Location), "Expecto.dll")
+      let expectoModuleDef = ModuleDefinition.ReadModule(expectoModulePath)
+      let testTypeDef = expectoModuleDef.Types.First(fun t -> t.FullName = "Expecto.Test")
+      let newTestLabelDef = testTypeDef.Methods.First(fun m -> m.Name = "NewTestLabel")
+      // let newTestLabelLocation = CodeLocation.getSourceLocationMI assembly newTestLabel
+
+      let testLabelType = Expecto.Test.TestLabel.GetType()
+
+      let invokeLocation = CodeLocation.getSourceLocationMI assembly (testLabelType.GetMethods().First())
+
+      let case = Test.TestLabel("hi", Test.TestCase(TestCode.Sync(fun () -> ()), FocusState.Normal), FocusState.Normal)
+      let instanceType = case.GetType()
+
+      let pdbPath = Path.ChangeExtension(assembly.Location, "pdb")
+      use pdbStream = new FileStream(pdbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+      use metadataProvider = MetadataReaderProvider.FromPortablePdbStream(pdbStream)
+      let metaReader = metadataProvider.GetMetadataReader()
+
+      let ilStream =  m.GetMethodBody().GetILAsByteArray()
+      
+
+      let addUserStrings = AssemblyMetadata.getUserStrings metaReader
+
+      let allStringLiterals = assembly.GetTypes() |> Array.collect _.GetMethods() |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
       ()
 
     testCase "when true is not (should fail)" <| fun _ ->
@@ -233,3 +361,19 @@ let tests =
       "╰〳 ಠ 益 ಠೃ 〵╯" |> Expect.equal true false
     }
   ]
+
+
+[<Tests>]
+let testsAboutTests = testList "Tests about Tests" [
+  testCase "Instance Declaration inspection" <| fun () ->
+    let getTestsFromList (test: Test) =
+      match test with
+      | TestLabel (_, TestList (tests, _), _) -> 
+        tests
+      | _ -> failwith "Not a test list"
+
+    let testListType = tests.GetType()
+    let childTests = tests |> getTestsFromList
+    let testCaseType = childTests.Head.GetType()
+    ()
+]
