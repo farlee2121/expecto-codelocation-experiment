@@ -1,5 +1,4 @@
-module Tests
-
+namespace Expecto.CodeLocation
 
 module ASTCodeLocation =
     open FSharp.Compiler.Text
