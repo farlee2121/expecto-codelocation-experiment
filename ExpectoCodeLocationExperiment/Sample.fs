@@ -236,42 +236,11 @@ module CodeLocation =
 
 
 module AssemblyMetadata =
-  open System.Reflection
   open System.Reflection.Metadata
-  open System.Reflection.Metadata.Ecma335
   open Mono.Reflection
-  open System
-  open System.Linq
-  let getUserStrings (metadata: MetadataReader) : string list  = 
-        let userStrings = ResizeArray()
-        
-        let nilHandle = MetadataTokens.UserStringHandle(0)
-        let mutable handle : UserStringHandle = metadata.GetNextHandle(nilHandle)
-        while (not handle.IsNil) do
-          userStrings.Add(metadata.GetUserString(handle))
-          handle <- metadata.GetNextHandle(handle)
+  open System.Reflection.Metadata.Ecma335
 
-        userStrings |> Seq.toList
-
-  // SOURCE: https://stackoverflow.com/questions/5490025/c-sharp-reflection-and-finding-all-references 
-  let findMethodReferences (methodBase: MethodBase) = 
-    // MethodBase methodBase = typeof(TestClass).GetMethod("Test");
-    let instructions = Mono.Reflection. Disassembler.GetInstructions(methodBase)
-    
-    for instruction in instructions do
-        let methodInfo : MethodInfo = instruction.Operand :?> MethodInfo;
-
-        if(methodInfo |> (not << isNull)) then
-            let type' : Type = methodInfo.DeclaringType;
-            let parameters : ParameterInfo[] = methodInfo.GetParameters();
-
-            Console.WriteLine("{0}.{1}({2});",
-                type'.FullName,
-                methodInfo.Name,
-                String.Join(", ", parameters.Select(fun p -> p.ParameterType.FullName + " " + p.Name).ToArray())
-            )
-
-  let listStringLiteralsInMethod (methodBase: #MethodBase) = 
+  let listStringLiteralsInMethod (methodBase: #MethodBase) : string list = 
     let instructions = Mono.Reflection. Disassembler.GetInstructions(methodBase)
     
     
@@ -284,13 +253,51 @@ module AssemblyMetadata =
     |> Seq.choose tryGetStringLiteral
     |> List.ofSeq
   
-  let findStringLiteralReferences (methodInfo: byte array) =
-    ()
+  type ILLocation = {
+    methodToken : MethodDefinitionHandle
+    instructionOffset: int
+  }
 
-open System.Linq
-open Mono.Cecil
+  let locateStringLiteralsInMethod (methodBase: #MethodBase) : (string*ILLocation) list = 
+    let instructions = Mono.Reflection. Disassembler.GetInstructions(methodBase)
+    
+    
+    let tryGetStringLiteral (instruction: Instruction) =
+      if instruction.OpCode.Value = (int16)ILOpCode.Ldstr 
+      then
+        let location = {
+          methodToken = MetadataTokens.MethodDefinitionHandle(methodBase.MetadataToken)
+          instructionOffset = instruction.Offset
+        } 
+        Some ((string instruction.Operand), location)
+      else None
+
+    instructions
+    |> Seq.choose tryGetStringLiteral
+    |> List.ofSeq
+  
+  open System.IO
+  let ilLocationToSourceLocation (metaReader: MetadataReader) (ilLocation: ILLocation) = 
+    
+    // Q: is loading and iterating this over and over going to be slow? 
+    // If so, then I think I should just return a dictionary of sequence points so I can look everything up by offset without hiding caching inside the method
+    let debugInfoHandle = ilLocation.methodToken.ToDebugInformationHandle()
+    let debugInfo = metaReader.GetMethodDebugInformation(debugInfoHandle)
+    let maybeSequencePoint = debugInfo.GetSequencePoints() |> Seq.tryFind (fun sp -> sp.Offset = ilLocation.instructionOffset)
+    match maybeSequencePoint with 
+    | None -> None
+    | Some sp -> 
+      // NOTE: Mono.Cecil's Instruction type has a SequencePoint member readily available
+      let document = metaReader.GetDocument(sp.Document)
+      let documentName = metaReader.GetString(document.Name)
+      Some {
+        sourcePath = documentName
+        lineNumber = sp.StartLine
+      }
+
+
+
 open System.Reflection.Metadata
-open System.Reflection.Metadata.Ecma335
 open System.IO
 
 
@@ -302,38 +309,24 @@ let tests =
   testList "samples" [
     testCase "universe exists (╭ರᴥ•́)" <| fun _ ->
       let assembly = Assembly.GetAssembly(typeof<LetMeGetTheCurrentAssembly>)
-      let types = assembly.DefinedTypes.ToList()
-      
-      let methods = Examples.testCaseExample.GetType().GetMethods()
-      let m = methods.First()
-
-      let testType = typeof<Expecto.Test>
-      let newTestLabel = testType.GetMethod("NewTestLabel")
-      let moduleDef= ModuleDefinition.ReadModule(assembly.Location)
-      let expectoModulePath= Path.Combine(Path.GetDirectoryName(assembly.Location), "Expecto.dll")
-      let expectoModuleDef = ModuleDefinition.ReadModule(expectoModulePath)
-      let testTypeDef = expectoModuleDef.Types.First(fun t -> t.FullName = "Expecto.Test")
-      let newTestLabelDef = testTypeDef.Methods.First(fun m -> m.Name = "NewTestLabel")
-      // let newTestLabelLocation = CodeLocation.getSourceLocationMI assembly newTestLabel
-
-      let testLabelType = Expecto.Test.TestLabel.GetType()
-
-      let invokeLocation = CodeLocation.getSourceLocationMI assembly (testLabelType.GetMethods().First())
-
-      let case = Test.TestLabel("hi", Test.TestCase(TestCode.Sync(fun () -> ()), FocusState.Normal), FocusState.Normal)
-      let instanceType = case.GetType()
 
       let pdbPath = Path.ChangeExtension(assembly.Location, "pdb")
       use pdbStream = new FileStream(pdbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
       use metadataProvider = MetadataReaderProvider.FromPortablePdbStream(pdbStream)
       let metaReader = metadataProvider.GetMetadataReader()
 
-      let ilStream =  m.GetMethodBody().GetILAsByteArray()
-      
+      let allMethods = assembly.GetTypes() |> Array.collect _.GetMethods()
+      let allStringLiterals = allMethods |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
+      let locatedStringLiterals = 
+        allMethods 
+        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList) 
+        |> Array.map (fun (st, ilLoc) -> 
+          st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
 
-      let addUserStrings = AssemblyMetadata.getUserStrings metaReader
+      let justTheLocatedOnes = 
+        locatedStringLiterals
+        |> Array.filter (snd >> Option.isSome)
 
-      let allStringLiterals = assembly.GetTypes() |> Array.collect _.GetMethods() |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
       ()
 
     testCase "when true is not (should fail)" <| fun _ ->
