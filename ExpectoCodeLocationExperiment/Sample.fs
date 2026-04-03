@@ -295,7 +295,12 @@ module AssemblyMetadata =
         lineNumber = sp.StartLine
       }
 
-
+  open System
+  let flattenNestedTypes (t: Type) : Type array=
+    let rec recurse (t: Type) : Type array =
+      let children = t.GetNestedTypes() |> Array.collect recurse 
+      Array.concat [ [|t|]; children]
+    recurse t
 
 open System.Reflection.Metadata
 open System.IO
@@ -315,18 +320,54 @@ let tests =
       use metadataProvider = MetadataReaderProvider.FromPortablePdbStream(pdbStream)
       let metaReader = metadataProvider.GetMetadataReader()
 
-      let allMethods = assembly.GetTypes() |> Array.collect _.GetMethods()
-      let allStringLiterals = allMethods |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
+      let allTypes = assembly.GetTypes() |> Array.collect AssemblyMetadata.flattenNestedTypes
+
+      let allMethodsFlags = BindingFlags.Instance ||| BindingFlags.Static ||| BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.FlattenHierarchy 
+      let allMethods = allTypes |> Array.collect _.GetMethods(allMethodsFlags)
+      let allConstructors = allTypes |> Array.collect _.GetConstructors(allMethodsFlags)
+      let allSearchables = 
+        [ 
+          allMethods |> Seq.cast<MethodBase>; 
+          allConstructors |> Seq.cast<MethodBase>
+        ] 
+        |> Seq.concat 
+        |> Array.ofSeq
+      let allStringLiterals = allSearchables |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
+
+      let mapLocation (st : string, ilLoc : AssemblyMetadata.ILLocation) = 
+          (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+
       let locatedStringLiterals = 
-        allMethods 
+        allSearchables 
         |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList) 
-        |> Array.map (fun (st, ilLoc) -> 
-          st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+        |> Array.map mapLocation
 
       let justTheLocatedOnes = 
         locatedStringLiterals
         |> Array.filter (snd >> Option.isSome)
 
+      let lookup = locatedStringLiterals |> Map
+
+      let maybeUniverse = lookup.TryFind ("universe exists " + "(╭ರᴥ•́)")
+    
+      let thisType =typeof<LetMeGetTheCurrentAssembly>.DeclaringType
+      let locationInTest = 
+        thisType.GetMethods(allMethodsFlags) 
+        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
+        |> Array.map mapLocation
+
+      let mysteriousType= assembly.GetType("<StartupCode$ExpectoCodeLocationExperiment>.$Tests")
+      let mysMethods = mysteriousType.GetMethods(allMethodsFlags)
+      let mysLocations = 
+        mysMethods
+        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
+        |> Array.map mapLocation
+
+      let constructorLocs =        
+        mysteriousType.GetConstructors(allMethodsFlags) 
+        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
+        |> Array.map mapLocation
+      
       ()
 
     testCase "when true is not (should fail)" <| fun _ ->
