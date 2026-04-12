@@ -276,9 +276,23 @@ module AssemblyMetadata =
     |> Seq.choose tryGetStringLiteral
     |> List.ofSeq
   
-  open System.IO
-  let ilLocationToSourceLocation (metaReader: MetadataReader) (ilLocation: ILLocation) = 
+  let getSequencePointsForMethod (metaReader: MetadataReader) (methodInfo: #MethodBase) : SequencePoint array = 
+    let debugInfoHandle = MetadataTokens.MethodDefinitionHandle(methodInfo.MetadataToken).ToDebugInformationHandle()
+    let debugInfo = metaReader.GetMethodDebugInformation(debugInfoHandle)
     
+    // if not debugInfo.SequencePointsBlob.IsNil then
+    //   debugInfo.GetSequencePoints() |> Array.ofSeq
+    // else Array.empty
+    
+    // TODO: This try-catch is horribly slow. Try to replace it
+    try
+      debugInfo.GetSequencePoints() |> Array.ofSeq
+    with | :? System.BadImageFormatException -> Array.empty
+
+  // let getSequencePointsRecursive (metaReader: MetadataReader) (methodInfo: #MethodBase) : SequencePoint array = 
+
+
+  let ilLocationToSourceLocation (metaReader: MetadataReader) (ilLocation: ILLocation) = 
     // Q: is loading and iterating this over and over going to be slow? 
     // If so, then I think I should just return a dictionary of sequence points so I can look everything up by offset without hiding caching inside the method
     let debugInfoHandle = ilLocation.methodToken.ToDebugInformationHandle()
@@ -302,6 +316,18 @@ module AssemblyMetadata =
       Array.concat [ [|t|]; children]
     recurse t
 
+  let getSearchableILForType (t: Type) : MethodBase array = 
+    // IMPORTANT: by default, GetMethods and GetConstructors will only get public instance methods. These binding flags get all public, private, instance, and static methods.
+    //            We might be able to narrow this list (i.e. just the TypeInitializer on the constructor side). It'll take some experimenting
+    let allMethodsFlags = BindingFlags.Instance ||| BindingFlags.Static ||| BindingFlags.Public ||| BindingFlags.NonPublic
+    [ 
+      t.GetMethods(allMethodsFlags) |> Seq.cast<MethodBase>; 
+      t.GetConstructors(allMethodsFlags) |> Seq.cast<MethodBase>
+    ] 
+    |> Seq.concat 
+    |> Array.ofSeq
+
+
 open System.Reflection.Metadata
 open System.IO
 
@@ -313,6 +339,29 @@ module Examples =
 let tests =
   testList "samples" [
     testCase "universe exists (╭ರᴥ•́)" <| fun _ ->
+      let getNameForDocumentHandle (metaReader: MetadataReader) (docHandle: DocumentHandle) =
+        let document = metaReader.GetDocument(docHandle)
+        metaReader.GetString(document.Name)
+
+      let getSequencePointByDocumentLookup (metaReader: MetadataReader) (searchables: MethodBase array) =
+        let allSequencePoints  = searchables |> Array.collect (AssemblyMetadata.getSequencePointsForMethod metaReader) 
+        
+        allSequencePoints 
+        |> Array.groupBy _.Document 
+        |> Array.map (fun (key, sp) -> getNameForDocumentHandle metaReader key, sp |> Array.sortBy _.Offset)
+        |> Map<string, SequencePoint array>
+
+      let getNearestSubsequentSequencePoint (metaReader: MetadataReader) (seqPointLookup: Map<string,SequencePoint array>) (ilLoc: AssemblyMetadata.ILLocation) : SequencePoint option = 
+        let debugInfoHandle = ilLoc.methodToken.ToDebugInformationHandle()
+        let debugInfo = metaReader.GetMethodDebugInformation(debugInfoHandle)
+        let targetDocName = debugInfo.Document |> getNameForDocumentHandle metaReader
+
+        let maxOffsetOvershoot= ilLoc.instructionOffset + 5
+        seqPointLookup |> Map.tryFind targetDocName
+        |> Option.bind (fun seqPoints -> 
+          seqPoints |> Array.tryFind (fun p -> ilLoc.instructionOffset <= p.Offset && p.Offset < maxOffsetOvershoot && not p.IsHidden)  
+        )
+
       let assembly = Assembly.GetAssembly(typeof<LetMeGetTheCurrentAssembly>)
 
       let pdbPath = Path.ChangeExtension(assembly.Location, "pdb")
@@ -320,54 +369,40 @@ let tests =
       use metadataProvider = MetadataReaderProvider.FromPortablePdbStream(pdbStream)
       let metaReader = metadataProvider.GetMetadataReader()
 
-      let allTypes = assembly.GetTypes() |> Array.collect AssemblyMetadata.flattenNestedTypes
 
-      let allMethodsFlags = BindingFlags.Instance ||| BindingFlags.Static ||| BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.FlattenHierarchy 
-      let allMethods = allTypes |> Array.collect _.GetMethods(allMethodsFlags)
-      let allConstructors = allTypes |> Array.collect _.GetConstructors(allMethodsFlags)
-      let allSearchables = 
-        [ 
-          allMethods |> Seq.cast<MethodBase>; 
-          allConstructors |> Seq.cast<MethodBase>
-        ] 
-        |> Seq.concat 
-        |> Array.ofSeq
-      let allStringLiterals = allSearchables |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
+      let allTypes = assembly.GetTypes() |> Array.collect AssemblyMetadata.flattenNestedTypes
+      let allSearchables = allTypes |> Array.collect AssemblyMetadata.getSearchableILForType
+      let spLookup = getSequencePointByDocumentLookup metaReader allSearchables
 
       let mapLocation (st : string, ilLoc : AssemblyMetadata.ILLocation) = 
-          (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+          // (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+          (st, getNearestSubsequentSequencePoint metaReader spLookup ilLoc)
+      // let allStringLiterals = allSearchables |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
+      // let locatedStringLiterals = 
+      //   allSearchables 
+      //   |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList) 
+      //   |> Array.map mapLocation
+      // let justTheLocatedOnes = 
+      //   locatedStringLiterals
+      //   |> Array.filter (snd >> Option.isSome)
+      // let lookup = locatedStringLiterals |> Map
+      // let maybeUniverse = lookup.TryFind ("universe exists " + "(╭ರᴥ•́)")  
 
-      let locatedStringLiterals = 
-        allSearchables 
-        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList) 
-        |> Array.map mapLocation
-
-      let justTheLocatedOnes = 
-        locatedStringLiterals
-        |> Array.filter (snd >> Option.isSome)
-
-      let lookup = locatedStringLiterals |> Map
-
-      let maybeUniverse = lookup.TryFind ("universe exists " + "(╭ರᴥ•́)")
-    
-      let thisType =typeof<LetMeGetTheCurrentAssembly>.DeclaringType
-      let locationInTest = 
-        thisType.GetMethods(allMethodsFlags) 
-        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
-        |> Array.map mapLocation
+      
 
       let mysteriousType= assembly.GetType("<StartupCode$ExpectoCodeLocationExperiment>.$Tests")
-      let mysMethods = mysteriousType.GetMethods(allMethodsFlags)
+      let mysMethods = mysteriousType |> AssemblyMetadata.getSearchableILForType
       let mysLocations = 
         mysMethods
         |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
+
+      let mysSourceLocations =
+        mysLocations
         |> Array.map mapLocation
 
-      let constructorLocs =        
-        mysteriousType.GetConstructors(allMethodsFlags) 
-        |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
-        |> Array.map mapLocation
-      
+      let testInTestList = mysLocations.[3]
+      let maybeLocate = testInTestList |> mapLocation
+
       ()
 
     testCase "when true is not (should fail)" <| fun _ ->
