@@ -328,6 +328,24 @@ module AssemblyMetadata =
     |> Array.ofSeq
 
 
+  let getMethodsRecursive (methodBase: #MethodBase) : MethodBase list = 
+    let rec recurse (methodBase: MethodBase) : MethodBase list =
+      if methodBase.GetMethodBody() |> (not << isNull)
+      then
+        let instructions = Mono.Reflection.Disassembler.GetInstructions(methodBase) |> List.ofSeq
+        
+        let tryGetCalledMethods (instruction: Instruction) =
+          match instruction.Operand with
+          | :? MethodInfo as mi -> recurse mi
+          | _ -> []
+
+        let childMethods = instructions |> List.collect tryGetCalledMethods
+
+        methodBase :: childMethods
+      else []
+      
+    recurse methodBase
+
 open System.Reflection.Metadata
 open System.IO
 
@@ -370,31 +388,35 @@ let tests =
       let metaReader = metadataProvider.GetMetadataReader()
 
 
-      let allTypes = assembly.GetTypes() |> Array.collect AssemblyMetadata.flattenNestedTypes
-      let allSearchables = allTypes |> Array.collect AssemblyMetadata.getSearchableILForType
-      let spLookup = getSequencePointByDocumentLookup metaReader allSearchables
+      // let allTypes = assembly.GetTypes() |> Array.collect AssemblyMetadata.flattenNestedTypes
+      // let allSearchables = allTypes |> Array.collect AssemblyMetadata.getSearchableILForType
+      // let spLookup = getSequencePointByDocumentLookup metaReader allSearchables
 
-      let mapLocation (st : string, ilLoc : AssemblyMetadata.ILLocation) = 
-          // (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
-          (st, getNearestSubsequentSequencePoint metaReader spLookup ilLoc)
-      // let allStringLiterals = allSearchables |> Array.collect (AssemblyMetadata.listStringLiteralsInMethod >> Array.ofList)
-      // let locatedStringLiterals = 
-      //   allSearchables 
-      //   |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList) 
-      //   |> Array.map mapLocation
-      // let justTheLocatedOnes = 
-      //   locatedStringLiterals
-      //   |> Array.filter (snd >> Option.isSome)
-      // let lookup = locatedStringLiterals |> Map
-      // let maybeUniverse = lookup.TryFind ("universe exists " + "(╭ರᴥ•́)")  
-
-      
+      // let mapLocation (st : string, ilLoc : AssemblyMetadata.ILLocation) = 
+      //     // (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+      //     (st, getNearestSubsequentSequencePoint metaReader spLookup ilLoc)
 
       let mysteriousType= assembly.GetType("<StartupCode$ExpectoCodeLocationExperiment>.$Tests")
-      let mysMethods = mysteriousType |> AssemblyMetadata.getSearchableILForType
+      let allChildrenOfTypeInitializer =  AssemblyMetadata.getMethodsRecursive (mysteriousType.TypeInitializer :> MethodBase)
+      // let mysMethods = mysteriousType |> AssemblyMetadata.getSearchableILForType
+      let mysMethods = allChildrenOfTypeInitializer |> Array.ofList
       let mysLocations = 
         mysMethods
         |> Array.collect (AssemblyMetadata.locateStringLiteralsInMethod >> Array.ofList)
+
+      let childSequencePoints = mysMethods |> Array.collect (AssemblyMetadata.getSequencePointsForMethod metaReader)
+
+
+
+      let possibleLambdaType  = assembly.GetTypes() |> Array.filter (fun t -> t.Name.Contains("@"))
+      let possibleLambdaMethods = possibleLambdaType |> Array.collect _.GetMethods()
+      let plmLiterals = possibleLambdaMethods |> Seq.collect AssemblyMetadata.locateStringLiteralsInMethod |> Array.ofSeq
+      let plnSeqPoints = possibleLambdaMethods |> Seq.collect (AssemblyMetadata.getSequencePointsForMethod metaReader) |> Array.ofSeq
+      
+      let spLookup = getSequencePointByDocumentLookup metaReader (possibleLambdaMethods |> Seq.cast<MethodBase> |> Array.ofSeq)
+      let mapLocation (st : string, ilLoc : AssemblyMetadata.ILLocation) = 
+        // (st, (AssemblyMetadata.ilLocationToSourceLocation metaReader ilLoc))
+        (st, getNearestSubsequentSequencePoint metaReader spLookup ilLoc)
 
       let mysSourceLocations =
         mysLocations
@@ -402,7 +424,6 @@ let tests =
 
       let testInTestList = mysLocations.[3]
       let maybeLocate = testInTestList |> mapLocation
-
       ()
 
     testCase "when true is not (should fail)" <| fun _ ->
