@@ -1,6 +1,7 @@
-﻿module ExpectoCodeLocationExperiment
+﻿namespace ExpectoCodeLocationExperiment
 open Expecto
 
-[<EntryPoint>]
-let main argv =
-    Tests.runTestsInAssemblyWithCLIArgs [] argv
+module Program = 
+    [<EntryPoint>]
+    let main argv =
+        Tests.runTestsInAssemblyWithCLIArgs [] argv
