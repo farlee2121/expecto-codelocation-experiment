@@ -3,14 +3,20 @@
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net9.0</TargetFramework>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="ASTCodeLocation.fs" />
+    <None Include="ILRepack.targets" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Update="FSharp.Core" Version="9.0.300" />
-    <PackageReference Include="FSharp.Compiler.Service" Version="43.9.300" PrivateAssets="compile" />
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.9.300" />
+    <PackageReference Include="ILRepack.Lib.MSBuild.Task" Version="2.0.44.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
   </ItemGroup>
 </Project>
