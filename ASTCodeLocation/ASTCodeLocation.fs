@@ -250,3 +250,63 @@ module ASTCodeLocation =
         | _ -> ()
 
         List.ofSeq allTests.Childs
+
+    open FSharp.Compiler.CodeAnalysis
+    // open FSharp.Compiler.Text
+    // open FSharp.Compiler.Syntax
+
+    type ASTSourceLocation = { 
+        fullTestname: string
+        sourcePath: string
+        lineNumber: int 
+    }
+    
+
+    let adapterEntryToSourceLocations (filePath: string) (adapterEntry: TestAdapterEntry<range>) : ASTSourceLocation list =
+        let getNameSeparator parentModuleType moduleType =
+            match parentModuleType, moduleType with
+            | None, _ -> ""
+            | Some "NoneModule", _
+            | Some _, "NoneModule" -> "."
+            | _ -> "+"
+
+        let rec recurse (parentFullName: string) (parentModuleType: string option) (adapterEntry: TestAdapterEntry<range>) : ASTSourceLocation list = 
+            let fullName =
+                parentFullName + (getNameSeparator parentModuleType adapterEntry.ModuleType) + adapterEntry.Name
+            
+            let location = 
+                {
+                    fullTestname = parentFullName + (getNameSeparator parentModuleType adapterEntry.ModuleType) + adapterEntry.Name
+                    sourcePath = filePath
+                    lineNumber = adapterEntry.Range.StartLine
+                }
+
+            let childLocations = adapterEntry.Childs |> List.ofSeq |> List.collect (recurse fullName (Some adapterEntry.ModuleType))
+
+            location :: childLocations
+
+        recurse "" None adapterEntry
+            
+    open System.IO
+    let getExpectoTestFromProjectByFile (projectPath: string) : Async<ASTSourceLocation list> = 
+        let getExpectoTestsForFile (parseResult: FSharpParseFileResults) =
+            let adapterEntries = getExpectoTests parseResult.ParseTree
+            let locations = adapterEntries |> List.collect (adapterEntryToSourceLocations parseResult.FileName)
+            locations 
+        
+        async {
+            let checker = FSharpChecker.Create()
+            // let projectOptions : FSharpProjectOptions = checker.GetProjectOptionsFromCommandLineArgs(projectPath, [||])
+            // let! projectSnapshot = FSharpProjectSnapshot.FromOptions(projectOptions, DocumentSource.FileSystem)\
+            // let! untypedASTByFile = projectSnapshot.SourceFiles |> List.map (fun fi -> checker.ParseFile(fi.FileName, projectSnapshot)) |> Async.Sequential
+            let projectDirectory = Path.GetDirectoryName(projectPath)
+            let files = System.IO.Directory.GetFiles(projectDirectory, "*.fs") |> List.ofArray
+            let parseIndividual (filePath: string) = 
+                let source=  File.ReadAllText(filePath)
+                checker.ParseFile(filePath, SourceText.ofString source, {FSharpParsingOptions.Default with SourceFiles= [|filePath|]})
+            let! untypedASTByFile = files |> List.map parseIndividual |> Async.Sequential
+            let tests = untypedASTByFile |> List.ofArray |> List.collect getExpectoTestsForFile
+            return tests
+        }
+        // from here I need to map to SourceLocation
+        // projectResults.AssemblyContents.ImplementationFiles |> List.map _.FileName |> checker.Check

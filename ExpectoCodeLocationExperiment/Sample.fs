@@ -127,6 +127,17 @@ module Examples =
 [<Tests>]
 let tests =
   testList "samples" [
+
+    testAsync "I'm async" {
+      Expect.isTrue true "some content so I can tell what it is in disassembly"
+    }
+
+    testTask "I'm task" {
+      Expect.isTrue true "wow. I ran a task test"
+    }
+
+    testTheory "I'm theory" [1;2;3] <| fun i -> ()
+
     testCase "universe exists (╭ರᴥ•́)" <| fun _ ->
       let getNameForDocumentHandle (metaReader: MetadataReader) (docHandle: DocumentHandle) =
         let document = metaReader.GetDocument(docHandle)
@@ -197,9 +208,12 @@ let tests =
       let maybeLocate = testInTestList |> mapLocation
       ()
 
-    testCase "when true is not (should fail)" <| fun _ ->
+    testCaseAsync "when true is not (should fail)" <| async {
+      let projectPath = Path.Combine(__SOURCE_DIRECTORY__, "ExpectoCodeLocationExperiment.fsproj")
+      let! tests = Expecto.CodeLocation.ASTCodeLocation.getExpectoTestFromProjectByFile projectPath
       let subject = false
       Expect.isTrue subject "I should fail because the subject is false"
+    }
 
     testCase "I'm skipped (should skip)" <| fun _ ->
       Tests.skiptest "Yup, waiting for a sunny day..."
@@ -232,9 +246,15 @@ let testsAboutTests = testList "Tests about Tests" [
       | TestLabel (_, TestList (tests, _), _) -> 
         tests
       | _ -> failwith "Not a test list"
+ 
 
     let testListType = tests.GetType()
     let childTests = tests |> getTestsFromList
     let testCaseType = childTests.Head.GetType()
+
+    let flatTests = Expecto.Test.toTestCodeList tests
+
+    let asyncTest = flatTests |> List.find (fun t -> t.name |> List.last = "I'm async")
+    
     ()
 ]
