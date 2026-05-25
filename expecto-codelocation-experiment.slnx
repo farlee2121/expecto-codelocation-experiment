@@ -1,4 +1,3 @@
 <Solution>
-  <Project Path="ASTCodeLocation/ASTCodeLocation.fsproj" />
   <Project Path="ExpectoCodeLocationExperiment/ExpectoCodeLocationExperiment.fsproj" />
 </Solution>

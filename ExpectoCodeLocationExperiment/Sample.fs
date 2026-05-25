@@ -208,12 +208,6 @@ let tests =
       let maybeLocate = testInTestList |> mapLocation
       ()
 
-    testCaseAsync "when true is not (should fail)" <| async {
-      let projectPath = Path.Combine(__SOURCE_DIRECTORY__, "ExpectoCodeLocationExperiment.fsproj")
-      let! tests = Expecto.CodeLocation.ASTCodeLocation.getExpectoTestFromProjectByFile projectPath
-      let subject = false
-      Expect.isTrue subject "I should fail because the subject is false"
-    }
 
     testCase "I'm skipped (should skip)" <| fun _ ->
       Tests.skiptest "Yup, waiting for a sunny day..."
